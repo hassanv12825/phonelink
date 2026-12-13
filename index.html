@@ -127,7 +127,7 @@
           <li><b>Point it at this QR code</b> and tap the link that appears</li>
           <li>The devices connect directly – <span class="lock">🔒 end-to-end encrypted</span></li>
         </ol>
-        <div class="note">A new QR code is made every time the devices disconnect.
+        <div class="note">Every time the devices disconnect, the chat is cleared on both and a new QR code is made.
           It contains a one-off secret key that never leaves your two devices.
           Data goes straight from device to device (WebRTC), and is additionally encrypted with that key (AES-256-GCM),
           so not even the connection broker can read or tamper with it.</div>
@@ -2626,6 +2626,13 @@ const blobUrls = [];        // received files, freed when history is cleared
 let unlinked = false;
 let everConnected = false;  // phone: has this page been connected at least once?
 let dialAttempts = 0;
+let lastRx = 0;             // when we last heard from the other device
+const PING_EVERY = 4000, DEAD_AFTER = 15000;
+setInterval(() => {
+  if (!chan) return;
+  if (Date.now() - lastRx > DEAD_AFTER) { onDisconnected(); return; }   // other side went silent
+  chan.sendJSON({ t: "ping" }).catch(() => {});
+}, PING_EVERY);
 
 // Optional advanced override: ?server=host:port[:path] to use your own PeerJS server
 function peerOptions() {
@@ -2809,11 +2816,13 @@ function handleConnection(c) {
   // Step 1: hello (base keys) carrying a fresh nonce. Step 2: both switch to
   // session keys and exchange "ready" – only a holder of the QR secret who is
   // live in *this* session can produce it.
+  // Our hello must always go out first (with the base key), even if theirs arrives before our "open".
+  const sendHello = () => helloSent ||= sc.sendJSON({ t: "hello", name: deviceName, nonce: myNonce, v: 1 }).catch(() => {});
   sc.onHello = async (msg) => {
     const o = msg.type === 1 ? JSON.parse(dec.decode(msg.payload)) : {};
     if (o.t !== "hello" || typeof o.nonce !== "string") throw new Error("bad hello");
     peerName = String(o.name || "device").slice(0, 30);
-    await helloSent;
+    await sendHello();
     const [hn, gn] = role === "host" ? [myNonce, o.nonce] : [o.nonce, myNonce];
     await sc.sendChain;                 // our hello is out with the base key
     sc.keys = await deriveKeys(b64u.dec(pairing.secret), role, hn, gn);
@@ -2821,7 +2830,7 @@ function handleConnection(c) {
     sc.sendJSON({ t: "ready" }).catch(() => {});
   };
 
-  c.on("open", () => { helloSent = sc.sendJSON({ t: "hello", name: deviceName, nonce: myNonce, v: 1 }).catch(() => {}); });
+  c.on("open", sendHello);
   c.on("data", async (data) => {
     let msg;
     try { msg = await sc.receive(data); }
@@ -2831,13 +2840,14 @@ function handleConnection(c) {
       else sysMsg("⚠️ Dropped a message that failed the integrity check.");
       return;
     }
+    if (c === conn) lastRx = Date.now();
     if (!verified) {
       if (msg.isHello || !ready) return;   // the hello was already handled above
       const o = msg.type === 1 ? JSON.parse(dec.decode(msg.payload)) : {};
       if (o.t !== "ready") return fail();
       verified = true; clearTimeout(killIfUnverified);
       if (conn && conn !== c) { try { conn.close(); } catch {} }   // replace older connection
-      conn = c; chan = sc;
+      conn = c; chan = sc; lastRx = Date.now();
       clearTimeout(retryTimer);
       onConnected(peerName);
       return;
@@ -2863,20 +2873,22 @@ function onConnected(name) {
 }
 function onDisconnected() {
   if (unlinked) return;
-  conn = null; chan = null;
-  sysMsg("Disconnected");
-  for (const [id, f] of incoming) { f.el.querySelector(".size").textContent += " – interrupted"; incoming.delete(id); }
+  const c = conn; conn = null; chan = null;
+  try { c && c.close(); } catch {}
+  clearHistory();                       // a disconnect ends the session: nothing of it is kept
   $("unpairBtn").classList.add("hidden");
   if (role === "host") {
     // the old code is dead from now on; show a fresh one straight away
-    renewHost("The phone disconnected, so a new QR code was made. Scan it to reconnect.");
+    renewHost("Disconnected – the chat was cleared and a new QR code was made. Scan it to connect again.");
   } else {
-    // keep the chat on screen so received files can still be saved
     clearTimeout(retryTimer);
     try { peer && peer.destroy(); } catch {}
-    setComposer(false);
-    sysMsg("To reconnect, scan the new QR code on your computer.");
-    setStatus("Disconnected – scan the new QR code", "bad");
+    $("chatView").style.display = "none"; $("pairView").style.display = "";
+    showGuestUI();
+    $("guestTitle").textContent = "Disconnected";
+    $("guestNote").textContent = "The chat was cleared on this phone and on the computer. To connect again, scan the new QR code on your computer.";
+    $("retryBtn").classList.add("hidden");
+    setStatus("Disconnected", "bad");
   }
 }
 function setComposer(on) {
@@ -2894,6 +2906,7 @@ function handleMessage({ type, payload }) {
     return;
   }
   const o = JSON.parse(dec.decode(payload));
+  if (o.t === "ping") return;
   if (o.t === "unlink") { unlinkHere(true); return; }
   if (o.t === "text") addText(o.text, false);
   else if (o.t === "file-start") {
@@ -3077,7 +3090,16 @@ $("unpairBtn").onclick = async () => {
   unlinkHere(false);
 };
 $("retryBtn").onclick = () => { clearTimeout(retryTimer); dialHost(); };
-window.addEventListener("beforeunload", () => { try { peer && peer.destroy(); } catch {} });
+function leavePage() {
+  unlinked = true;                       // no renewal work while the page is going away
+  clearHistory();
+  try { conn && conn.close(); } catch {}
+  try { peer && peer.destroy(); } catch {}
+  conn = null; chan = null;
+}
+window.addEventListener("pagehide", leavePage);
+window.addEventListener("beforeunload", leavePage);
+window.addEventListener("pageshow", (e) => { if (e.persisted) location.replace(location.pathname + location.search); });
 
 window.addEventListener("error", (e) => setStatus("Error: " + (e.message || "unknown"), "bad"));
 init().catch((e) => { console.error(e); setStatus("Error: " + e.message, "bad"); });
