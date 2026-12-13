@@ -127,7 +127,8 @@
           <li><b>Point it at this QR code</b> and tap the link that appears</li>
           <li>The devices connect directly – <span class="lock">🔒 end-to-end encrypted</span></li>
         </ol>
-        <div class="note">The QR code contains a one-off secret key that never leaves your two devices.
+        <div class="note">A new QR code is made every time the devices disconnect.
+          It contains a one-off secret key that never leaves your two devices.
           Data goes straight from device to device (WebRTC), and is additionally encrypted with that key (AES-256-GCM),
           so not even the connection broker can read or tamper with it.</div>
         <div class="warnBox hidden" id="fileWarn">
@@ -2623,6 +2624,8 @@ let sendQueue = Promise.resolve();
 const incoming = new Map(); // fileId -> { meta, parts, received, el }
 const blobUrls = [];        // received files, freed when history is cleared
 let unlinked = false;
+let everConnected = false;  // phone: has this page been connected at least once?
+let dialAttempts = 0;
 
 // Optional advanced override: ?server=host:port[:path] to use your own PeerJS server
 function peerOptions() {
@@ -2640,29 +2643,31 @@ function peerOptions() {
 // ---------- startup ----------
 async function init() {
   // 1) Arrived by scanning a QR code? -> become guest
+  // Pairings are one-time: a new QR code is made for every session and nothing is stored.
+  clearPairing();   // remove pairings saved by older versions
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get("p") && h.get("k")) {
     pairing = { role: "guest", peerId: h.get("p"), secret: h.get("k") };
-    savePairing(pairing);
     // remove the secret from the address bar
     history.replaceState(null, "", location.pathname + location.search);
+  } else if (isMobile) {
+    // phone opened the site directly: it has to scan the computer's code
+    role = "guest"; showGuestUI();
+    $("guestTitle").textContent = "Scan the QR code on your computer";
+    $("guestNote").textContent = "Open PhoneLink on your computer, then point your phone's Camera app at the QR code it shows and tap the link.";
+    $("retryBtn").classList.add("hidden");
+    setStatus("Not connected", "");
+    return;
   } else {
-    pairing = loadPairing();
-  }
-  if (!pairing) {
-    pairing = { role: "host", peerId: "phonelink-" + randHex(12), secret: b64u.enc(crypto.getRandomValues(new Uint8Array(32))) };
-    savePairing(pairing);
+    pairing = newPairing();
   }
   role = pairing.role;
-  $("unpairBtn").classList.toggle("hidden", false);
   if (role === "host") showHostUI(); else showGuestUI();
 
   const problem = !(window.crypto && crypto.subtle) ? "This browser window can't encrypt (open the page over https://)"
     : typeof RTCPeerConnection === "undefined" ? "This browser window doesn't allow direct connections (WebRTC)"
     : typeof Peer === "undefined" ? "Connection library failed to load" : "";
   if (problem) { setStatus(problem, "bad"); return; }
-  const notice = store.get("phonelink.notice");
-  if (notice) { store.del("phonelink.notice"); $("unlinkNote").textContent = "✓ " + notice; $("unlinkNote").classList.remove("hidden"); }
   try { keys = await deriveKeys(b64u.dec(pairing.secret), role); }
   catch (e) { setStatus("Encryption unavailable here: " + e.message, "bad"); return; }
   if (role === "host") startHost(); else startGuest();
@@ -2695,6 +2700,30 @@ function renderQR() {
 }
 
 // ---------- host (computer) ----------
+function newPairing() {
+  return { role: "host", peerId: "phonelink-" + randHex(12), secret: b64u.enc(crypto.getRandomValues(new Uint8Array(32))) };
+}
+function showNote(text) {
+  $("unlinkNote").textContent = text ? "✓ " + text : "";
+  $("unlinkNote").classList.toggle("hidden", !text);
+}
+// Throw away the current code and key, and show a brand-new QR code.
+let renewing = null;
+function renewHost(note) {
+  if (renewing) return renewing;
+  renewing = (async () => {
+    const c = conn; conn = null; chan = null;
+    try { c && c.close(); } catch {}
+    const old = peer; peer = null;
+    try { old && old.destroy(); } catch {}
+    pairing = newPairing();
+    keys = await deriveKeys(b64u.dec(pairing.secret), "host");
+    $("chatView").style.display = "none"; $("pairView").style.display = "";
+    showHostUI(); showNote(note);
+    startHost();
+  })().finally(() => { renewing = null; });
+  return renewing;
+}
 function showHostUI() {
   $("hostCard").classList.remove("hidden");
   $("guestCard").classList.add("hidden");
@@ -2710,15 +2739,16 @@ function showGuestUI() {
 }
 function startHost() {
   setStatus("Connecting to broker…", "wait");
-  peer = new Peer(pairing.peerId, peerOptions());
-  peer.on("open", () => setStatus(chan ? "Connected" : "Waiting for phone", chan ? "ok" : "wait"));
-  peer.on("connection", (c) => handleConnection(c));
-  peer.on("disconnected", () => { if (!peer.destroyed) setTimeout(() => { try { peer.reconnect(); } catch {} }, 2000); });
-  peer.on("error", (e) => {
+  const p = peer = new Peer(pairing.peerId, peerOptions());
+  const current = () => p === peer && !p.destroyed;   // ignore events from a replaced code
+  p.on("open", () => { if (current()) setStatus(chan ? "Connected" : "Waiting for phone", chan ? "ok" : "wait"); });
+  p.on("connection", (c) => { if (current()) handleConnection(c); else try { c.close(); } catch {} });
+  p.on("disconnected", () => { if (current()) setTimeout(() => { if (current()) try { p.reconnect(); } catch {} }, 2000); });
+  p.on("error", (e) => {
     console.warn("peer error", e.type, e);
-    if (e.type === "unavailable-id") { // previous tab/session still holds the id – retry shortly
-      setStatus("Another PhoneLink tab is open? Retrying…", "wait");
-      peer.destroy(); setTimeout(startHost, 4000);
+    if (!current()) return;
+    if (e.type === "unavailable-id") { // extremely unlikely with random ids: just make another code
+      renewHost("");
     } else if (["network", "server-error", "socket-error", "socket-closed"].includes(e.type)) {
       if (!chan) setStatus("Network problem – retrying…", "bad");   // an open device link keeps working
     }
@@ -2733,11 +2763,10 @@ function startGuest() {
   peer.on("disconnected", () => { if (!peer.destroyed) setTimeout(() => { try { peer.reconnect(); } catch {} }, 2000); });
   peer.on("error", (e) => {
     console.warn("peer error", e.type, e);
+    if (everConnected) return;
     if (e.type === "peer-unavailable") {
-      $("guestTitle").textContent = "Your computer isn't reachable";
-      $("guestNote").textContent = "Open the PhoneLink page on your computer. This phone will keep trying to reconnect automatically.";
-      setStatus("Computer offline", "bad");
-      scheduleRetry(5000);
+      if (dialAttempts < 3) { setStatus("Looking for your computer…", "wait"); scheduleRetry(3000); return; }
+      guestExpired();
     } else if (["network", "server-error", "socket-error", "socket-closed"].includes(e.type)) {
       if (!chan) { setStatus("Network problem – retrying…", "bad"); scheduleRetry(5000); }
     }
@@ -2745,11 +2774,22 @@ function startGuest() {
 }
 function scheduleRetry(ms) {
   clearTimeout(retryTimer);
-  retryTimer = setTimeout(() => { if (!chan) dialHost(); }, ms);
+  retryTimer = setTimeout(() => { if (!chan && !everConnected) dialHost(); }, ms);
+}
+// The code this phone scanned no longer exists (computer made a new one, or its page is closed).
+function guestExpired() {
+  clearTimeout(retryTimer);
+  try { peer && peer.destroy(); } catch {}
+  showGuestUI();
+  $("guestTitle").textContent = "This QR code has expired";
+  $("guestNote").textContent = "Scan the QR code that's on your computer screen now. (A new code is made every time the devices disconnect.)";
+  $("retryBtn").classList.add("hidden");
+  setStatus("Not connected", "bad");
 }
 function dialHost() {
-  if (chan || !peer || peer.destroyed) return;
+  if (chan || everConnected || !peer || peer.destroyed) return;
   if (peer.disconnected) { try { peer.reconnect(); } catch {} return; }
+  dialAttempts++;
   setStatus("Connecting…", "wait");
   const c = peer.connect(pairing.peerId, { reliable: true, serialization: "raw" });
   handleConnection(c);
@@ -2812,6 +2852,9 @@ function handleConnection(c) {
 }
 
 function onConnected(name) {
+  everConnected = true;
+  $("unpairBtn").classList.remove("hidden");
+  setComposer(true);
   setStatus("Connected to " + name + " 🔒", "ok");
   $("pairView").style.display = "none";
   $("chatView").style.display = "flex";
@@ -2823,14 +2866,21 @@ function onDisconnected() {
   conn = null; chan = null;
   sysMsg("Disconnected");
   for (const [id, f] of incoming) { f.el.querySelector(".size").textContent += " – interrupted"; incoming.delete(id); }
+  $("unpairBtn").classList.add("hidden");
   if (role === "host") {
-    setStatus("Phone disconnected – waiting", "wait");
-    $("pairView").style.display = ""; $("chatView").style.display = "none";
-    renderQR();
+    // the old code is dead from now on; show a fresh one straight away
+    renewHost("The phone disconnected, so a new QR code was made. Scan it to reconnect.");
   } else {
-    setStatus("Reconnecting…", "wait");
-    scheduleRetry(1500);
+    // keep the chat on screen so received files can still be saved
+    clearTimeout(retryTimer);
+    try { peer && peer.destroy(); } catch {}
+    setComposer(false);
+    sysMsg("To reconnect, scan the new QR code on your computer.");
+    setStatus("Disconnected – scan the new QR code", "bad");
   }
+}
+function setComposer(on) {
+  for (const id of ["textIn", "sendBtn", "attachBtn"]) $(id).disabled = !on;
 }
 
 // ---------- incoming messages ----------
@@ -2990,25 +3040,20 @@ function clearHistory() {
   incoming.clear();
   $("textIn").value = ""; autoGrow();
 }
-function resetPairing() {
-  clearPairing();
-  try { peer && peer.destroy(); } catch {}
-  location.replace(location.pathname + location.search);
-}
 // Unlink on this device. byOther = the other device asked for it.
 function unlinkHere(byOther) {
   if (unlinked) return;
   unlinked = true;
   clearHistory();
-  clearPairing();
   clearTimeout(retryTimer);
-  const c = conn; conn = null; chan = null;
-  try { c && c.close(); } catch {}
-  try { peer && peer.destroy(); } catch {}
+  if (role !== "host") {
+    const c = conn; conn = null; chan = null;
+    try { c && c.close(); } catch {}
+    try { peer && peer.destroy(); } catch {}
+  }
   const msg = (byOther ? "The other device unlinked." : "Unlinked.") + " Chat history cleared on both devices.";
   if (role === "host") {
-    store.set("phonelink.notice", msg);          // show after the page renews its QR code
-    location.replace(location.pathname + location.search);
+    renewHost(msg).then(() => { unlinked = false; });
   } else {
     // Phone: don't turn into a QR screen – just explain how to link again.
     $("chatView").style.display = "none"; $("pairView").style.display = "";
@@ -3019,7 +3064,7 @@ function unlinkHere(byOther) {
     setStatus("Unlinked", "");
   }
 }
-$("newQrBtn").onclick = resetPairing;
+$("newQrBtn").onclick = () => renewHost("New QR code made – the previous one no longer works.");
 $("unpairBtn").onclick = async () => {
   let ok = true;
   try { ok = confirm("Unlink devices?\n\nThe chat history will be cleared on BOTH devices, and you'll need to scan a new QR code to link again."); } catch {}
@@ -3032,10 +3077,6 @@ $("unpairBtn").onclick = async () => {
   unlinkHere(false);
 };
 $("retryBtn").onclick = () => { clearTimeout(retryTimer); dialHost(); };
-document.addEventListener("visibilitychange", () => {
-  // phones suspend background tabs; reconnect when coming back
-  if (document.visibilityState === "visible" && role === "guest" && !chan) { clearTimeout(retryTimer); scheduleRetry(300); }
-});
 window.addEventListener("beforeunload", () => { try { peer && peer.destroy(); } catch {} });
 
 window.addEventListener("error", (e) => setStatus("Error: " + (e.message || "unknown"), "bad"));
