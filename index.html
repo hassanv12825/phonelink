@@ -113,7 +113,7 @@
 <header>
   <h1>Phone<span>Link</span></h1>
   <div class="status"><i class="dot" id="dot"></i><span id="statusText">Starting…</span></div>
-  <button class="small hidden" id="unpairBtn" title="Forget this pairing and generate a new QR code">Unlink</button>
+  <button class="small hidden" id="unpairBtn" title="Unlink devices and clear the chat on both">Unlink</button>
 </header>
 
 <main>
@@ -140,6 +140,7 @@
             <input id="baseUrlIn" placeholder="https://your-site.example/phonelink.html">
           </div>
         </div>
+        <div class="note hidden" id="unlinkNote" style="color:var(--accent)"></div>
         <div class="linkRow">
           <button class="small" id="copyLinkBtn">Copy pairing link</button>
           <button class="small" id="newQrBtn" title="Invalidate the old code and make a new one">New code</button>
@@ -2620,6 +2621,8 @@ let conn = null;          // active PeerJS DataConnection
 let retryTimer = null;
 let sendQueue = Promise.resolve();
 const incoming = new Map(); // fileId -> { meta, parts, received, el }
+const blobUrls = [];        // received files, freed when history is cleared
+let unlinked = false;
 
 // Optional advanced override: ?server=host:port[:path] to use your own PeerJS server
 function peerOptions() {
@@ -2658,6 +2661,8 @@ async function init() {
     : typeof RTCPeerConnection === "undefined" ? "This browser window doesn't allow direct connections (WebRTC)"
     : typeof Peer === "undefined" ? "Connection library failed to load" : "";
   if (problem) { setStatus(problem, "bad"); return; }
+  const notice = store.get("phonelink.notice");
+  if (notice) { store.del("phonelink.notice"); $("unlinkNote").textContent = "✓ " + notice; $("unlinkNote").classList.remove("hidden"); }
   try { keys = await deriveKeys(b64u.dec(pairing.secret), role); }
   catch (e) { setStatus("Encryption unavailable here: " + e.message, "bad"); return; }
   if (role === "host") startHost(); else startGuest();
@@ -2814,6 +2819,7 @@ function onConnected(name) {
   if (!isMobile) $("textIn").focus();
 }
 function onDisconnected() {
+  if (unlinked) return;
   conn = null; chan = null;
   sysMsg("Disconnected");
   for (const [id, f] of incoming) { f.el.querySelector(".size").textContent += " – interrupted"; incoming.delete(id); }
@@ -2838,6 +2844,7 @@ function handleMessage({ type, payload }) {
     return;
   }
   const o = JSON.parse(dec.decode(payload));
+  if (o.t === "unlink") { unlinkHere(true); return; }
   if (o.t === "text") addText(o.text, false);
   else if (o.t === "file-start") {
     const el = fileBubble(o.name, o.size, false);
@@ -2925,7 +2932,7 @@ function finishFile(el, blob, name) {
   setProgress(el, 1);
   el.querySelector(".size").textContent = fmtSize(blob.size) + " – received ✓";
   el.querySelector(".bar").remove();
-  const url = URL.createObjectURL(blob);
+  const url = URL.createObjectURL(blob); blobUrls.push(url);
   const host = el.querySelector(".file > div:last-child");
   if (/^image\//.test(blob.type)) {
     const img = document.createElement("img"); img.className = "preview"; img.src = url; img.alt = name; host.appendChild(img);
@@ -2976,18 +2983,53 @@ $("copyLinkBtn").onclick = async () => {
   catch { try { prompt("Pairing link (keep it private – it contains the key):", u); } catch {} }
   setTimeout(() => $("copyLinkBtn").textContent = "Copy pairing link", 1500);
 };
+// Wipe the conversation: messages, received files (freed from memory), drafts, partial transfers.
+function clearHistory() {
+  $("feed").replaceChildren();
+  blobUrls.splice(0).forEach(u => URL.revokeObjectURL(u));
+  incoming.clear();
+  $("textIn").value = ""; autoGrow();
+}
 function resetPairing() {
   clearPairing();
   try { peer && peer.destroy(); } catch {}
   location.replace(location.pathname + location.search);
 }
-$("newQrBtn").onclick = resetPairing;
-$("unpairBtn").onclick = () => {
-  let ok = true; try { ok = confirm("Unlink devices? The current QR code / link stops working and you'll need to scan a new one."); } catch {}
-  if (ok) {
-    if (chan) chan.sendJSON({ t: "text", text: "(The other device unlinked.)" }).catch(() => {});
-    setTimeout(resetPairing, 300);
+// Unlink on this device. byOther = the other device asked for it.
+function unlinkHere(byOther) {
+  if (unlinked) return;
+  unlinked = true;
+  clearHistory();
+  clearPairing();
+  clearTimeout(retryTimer);
+  const c = conn; conn = null; chan = null;
+  try { c && c.close(); } catch {}
+  try { peer && peer.destroy(); } catch {}
+  const msg = (byOther ? "The other device unlinked." : "Unlinked.") + " Chat history cleared on both devices.";
+  if (role === "host") {
+    store.set("phonelink.notice", msg);          // show after the page renews its QR code
+    location.replace(location.pathname + location.search);
+  } else {
+    // Phone: don't turn into a QR screen – just explain how to link again.
+    $("chatView").style.display = "none"; $("pairView").style.display = "";
+    $("hostCard").classList.add("hidden"); $("guestCard").classList.remove("hidden");
+    $("guestTitle").textContent = "Unlinked";
+    $("guestNote").textContent = msg + " To link again, open PhoneLink on your computer and scan its new QR code.";
+    $("retryBtn").classList.add("hidden"); $("unpairBtn").classList.add("hidden");
+    setStatus("Unlinked", "");
   }
+}
+$("newQrBtn").onclick = resetPairing;
+$("unpairBtn").onclick = async () => {
+  let ok = true;
+  try { ok = confirm("Unlink devices?\n\nThe chat history will be cleared on BOTH devices, and you'll need to scan a new QR code to link again."); } catch {}
+  if (!ok) return;
+  if (chan) {   // tell the other device to wipe its copy too, then wait until it's actually sent
+    const c = chan;
+    try { await Promise.race([c.sendJSON({ t: "unlink" }).then(() => c.waitDrain()), new Promise(r => setTimeout(r, 1500))]); } catch {}
+    await new Promise(r => setTimeout(r, 300));
+  }
+  unlinkHere(false);
 };
 $("retryBtn").onclick = () => { clearTimeout(retryTimer); dialHost(); };
 document.addEventListener("visibilitychange", () => {
