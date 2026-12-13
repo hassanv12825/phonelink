@@ -2934,6 +2934,7 @@ function sendFiles(files) {
   if (!chan) { sysMsg("Not connected"); return; }
   for (const file of files) {
     const el = fileBubble(file.name, file.size, true);
+    showPreview(el, file, file.name);    // see your own picture/video right away
     sendQueue = sendQueue.then(() => sendOneFile(file, el)).catch(e => {
       el.querySelector(".size").textContent = "Failed: " + e.message;
     });
@@ -2957,6 +2958,7 @@ async function sendOneFile(file, el) {
   await c.waitDrain();
   setProgress(el, 1);
   el.querySelector(".size").textContent = fmtSize(file.size) + " – sent ✓";
+  el.querySelector(".bar")?.remove();
 }
 
 // ---------- UI rendering ----------
@@ -2991,19 +2993,31 @@ function fileBubble(name, size, mine) {
   return d;
 }
 function setProgress(el, frac) { el.querySelector(".bar > i").style.width = Math.min(100, frac * 100).toFixed(1) + "%"; }
+// Show a picture/video inside a file message (used for both sent and received files).
+// Returns the object URL, which is freed when the chat is cleared.
+function showPreview(el, blob, name) {
+  const url = URL.createObjectURL(blob); blobUrls.push(url);
+  const host = el.querySelector(".file > div:last-child");
+  if (/^image\//.test(blob.type)) {
+    const img = document.createElement("img"); img.className = "preview"; img.src = url; img.alt = name;
+    img.title = "Click to view full size"; img.style.cursor = "zoom-in";
+    img.onclick = () => window.open(url, "_blank");
+    img.onload = () => { const f = $("feed"); f.scrollTop = f.scrollHeight; };
+    host.appendChild(img);
+    el.querySelector(".icon").textContent = "🖼️";
+  } else if (/^video\//.test(blob.type)) {
+    const v = document.createElement("video"); v.className = "preview"; v.src = url; v.controls = true; v.playsInline = true;
+    host.appendChild(v);
+    el.querySelector(".icon").textContent = "🎬";
+  }
+  return url;
+}
 function finishFile(el, blob, name) {
   setProgress(el, 1);
   el.querySelector(".size").textContent = fmtSize(blob.size) + " – received ✓";
   el.querySelector(".bar").remove();
-  const url = URL.createObjectURL(blob); blobUrls.push(url);
+  const url = showPreview(el, blob, name);
   const host = el.querySelector(".file > div:last-child");
-  if (/^image\//.test(blob.type)) {
-    const img = document.createElement("img"); img.className = "preview"; img.src = url; img.alt = name; host.appendChild(img);
-    el.querySelector(".icon").textContent = "🖼️";
-  } else if (/^video\//.test(blob.type)) {
-    const v = document.createElement("video"); v.className = "preview"; v.src = url; v.controls = true; host.appendChild(v);
-    el.querySelector(".icon").textContent = "🎬";
-  }
   const a = document.createElement("a"); a.className = "dl"; a.href = url; a.download = name; a.textContent = "⬇ Save";
   host.appendChild(a);
   if (navigator.canShare && isMobile) {
